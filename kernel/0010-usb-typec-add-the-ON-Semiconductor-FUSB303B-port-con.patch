@@ -13,8 +13,8 @@ Co-Authored-By: Claude Fable 5.1 <noreply@anthropic.com>
 ---
  drivers/usb/typec/Kconfig    |  12 +
  drivers/usb/typec/Makefile   |   1 +
- drivers/usb/typec/fusb303b.c | 848 +++++++++++++++++++++++++++++++++++
- 3 files changed, 861 insertions(+)
+ drivers/usb/typec/fusb303b.c | 851 +++++++++++++++++++++++++++++++++++
+ 3 files changed, 864 insertions(+)
  create mode 100644 drivers/usb/typec/fusb303b.c
 
 diff --git a/drivers/usb/typec/Kconfig b/drivers/usb/typec/Kconfig
@@ -53,10 +53,10 @@ index 8a6a1c663..2542adffc 100644
  obj-$(CONFIG_TYPEC)		+= mux/
 diff --git a/drivers/usb/typec/fusb303b.c b/drivers/usb/typec/fusb303b.c
 new file mode 100644
-index 000000000..71fa6fbd3
+index 000000000..ed4a43eaa
 --- /dev/null
 +++ b/drivers/usb/typec/fusb303b.c
-@@ -0,0 +1,848 @@
+@@ -0,0 +1,851 @@
 +// SPDX-License-Identifier: GPL-2.0
 +/*
 + * ON Semiconductor FUSB303B Autonomous USB Type-C Port Controller driver
@@ -294,6 +294,9 @@ index 000000000..71fa6fbd3
 +					&propval);
 +	if (ret)
 +		dev_err(chip->dev, "Regulator failed to adjust current draw\n");
++	else
++		/* set_property does not notify; userspace watches for the new limit */
++		power_supply_changed(chip->vbus_psy);
 +}
 +
 +static void fusb303b_negotiate_work(struct work_struct *work)

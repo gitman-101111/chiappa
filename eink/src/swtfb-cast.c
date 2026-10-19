@@ -87,6 +87,26 @@ static int g_have_buffer, g_ready, g_failed;
 static rect_t g_damage;
 static int g_have_damage;
 
+static int follow_shm(void) {
+    size_t len = (size_t)g_panel_w * g_panel_h * 2;
+    int fd = open(SHM_PATH, O_RDWR | O_CLOEXEC);
+    if (fd < 0) return 0;
+    void *p = mmap(g_fb, len, PROT_WRITE, MAP_SHARED | MAP_FIXED, fd, 0);
+    close(fd);
+    return p != MAP_FAILED;
+}
+
+static int ipc_connect(void) {
+    int s = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
+    if (s < 0) return -1;
+    struct sockaddr_un a = { .sun_family = AF_UNIX };
+    strncpy(a.sun_path, IPC_PATH, sizeof(a.sun_path) - 1);
+    if (connect(s, (struct sockaddr *)&a, sizeof a) < 0) { close(s); return -1; }
+    return s;
+}
+
+static int g_need_full;
+
 static void ipc_send(rect_t r) {
     /* Vendor-style feel: small updates (key flashes, cursors) refresh with
      * the fast waveform; large ones (page loads, scrolls) at full quality. */
@@ -96,15 +116,11 @@ static void ipc_send(rect_t r) {
             ? g_waveform_fast
             : g_waveform;
     update_t u = { r, wf, 0 };
-    if (write(g_ipc, &u, sizeof u) != (ssize_t)sizeof u) {
-        /* bridge restarted: reconnect once */
-        close(g_ipc);
-        g_ipc = socket(AF_UNIX, SOCK_STREAM, 0);
-        struct sockaddr_un a = { .sun_family = AF_UNIX };
-        strncpy(a.sun_path, IPC_PATH, sizeof(a.sun_path) - 1);
-        if (connect(g_ipc, (struct sockaddr *)&a, sizeof a) == 0)
-            (void)!write(g_ipc, &u, sizeof u);
-    }
+    if (g_ipc >= 0 && send(g_ipc, &u, sizeof u, MSG_NOSIGNAL) == (ssize_t)sizeof u)
+        return;
+    if (g_ipc >= 0) close(g_ipc);
+    g_ipc = ipc_connect();
+    if (g_ipc >= 0 && follow_shm()) g_need_full = 1;
 }
 
 static inline uint16_t px565(uint32_t x) {
@@ -239,10 +255,8 @@ int main(void) {
     if (g_fb == MAP_FAILED) { perror("swtfb-cast: mmap"); return 1; }
     close(fbfd);
 
-    g_ipc = socket(AF_UNIX, SOCK_STREAM, 0);
-    struct sockaddr_un a = { .sun_family = AF_UNIX };
-    strncpy(a.sun_path, IPC_PATH, sizeof(a.sun_path) - 1);
-    if (connect(g_ipc, (struct sockaddr *)&a, sizeof a) < 0) {
+    g_ipc = ipc_connect();
+    if (g_ipc < 0) {
         perror("swtfb-cast: connect " IPC_PATH);
         return 1;
     }
@@ -261,6 +275,7 @@ int main(void) {
 
     int first = 1;
     for (;;) {
+        if (g_need_full) { first = 1; g_need_full = 0; }
         struct zwlr_screencopy_frame_v1 *frame =
             zwlr_screencopy_manager_v1_capture_output(g_mgr, 0, g_output);
         zwlr_screencopy_frame_v1_add_listener(frame, &frame_listener, NULL);
@@ -284,8 +299,10 @@ int main(void) {
                     ? g_damage
                     : (rect_t){0, 0, (uint32_t)g_panel_w, (uint32_t)g_panel_h};
                 /* clamp */
-                if (r.left + r.width > (uint32_t)g_panel_w) r.width = g_panel_w - r.left;
-                if (r.top + r.height > (uint32_t)g_panel_h) r.height = g_panel_h - r.top;
+                if (r.left >= (uint32_t)g_panel_w || r.top >= (uint32_t)g_panel_h)
+                    r.width = r.height = 0;
+                if (r.width > (uint32_t)g_panel_w - r.left) r.width = g_panel_w - r.left;
+                if (r.height > (uint32_t)g_panel_h - r.top) r.height = g_panel_h - r.top;
                 if (r.width && r.height) { blit_rect(r); ipc_send(r); }
             } else {
                 blit_scaled();

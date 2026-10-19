@@ -1,6 +1,6 @@
 /* chiappa-eink-show — blit a full-screen image to the einkbridge panel.
  *
- * Usage: chiappa-eink-show <file> [waveform]
+ * Usage: chiappa-eink-show [--wait] <file> [waveform]
  *
  * <file> is a raw, headerless image sized to the panel (REQUIRED
  * SWTFB_WIDTH x SWTFB_HEIGHT env vars; e.g. 954x1696 on the Paper Pro Move):
@@ -16,8 +16,11 @@
  * nothing but libc — the einkbridge does all the panel/waveform work; a client
  * only writes pixels into the shared framebuffer and pokes the IPC socket.
  * (Sibling to swtfb_fill.c; same rm2fb protocol as einkbridge.cpp.)
+ *
+ * --wait returns once the frame has landed on the panel (SWTFB_REFRESH_COUNT).
  */
 #include <fcntl.h>
+#include <poll.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -26,7 +29,10 @@
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/un.h>
+#include <time.h>
 #include <unistd.h>
+
+#define WAIT_TIMEOUT_MS 10000
 
 /* Panel geometry: REQUIRED SWTFB_WIDTH/SWTFB_HEIGHT env vars (same
  * convention as einkbridge). No compiled-in default. */
@@ -59,9 +65,50 @@ static inline uint16_t rgb565(uint8_t r, uint8_t g, uint8_t b) {
     return (uint16_t)(((r >> 3) << 11) | ((g >> 2) << 5) | (b >> 3));
 }
 
+static int read_counts(int fd, unsigned *started, unsigned *completed) {
+    char b[64];
+    ssize_t n = pread(fd, b, sizeof(b) - 1, 0);
+    if (n <= 0) return -1;
+    b[n] = 0;
+    return sscanf(b, "%u %u", started, completed) == 2 ? 0 : -1;
+}
+
+static long long now_ms(void) {
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (long long)ts.tv_sec * 1000 + ts.tv_nsec / 1000000;
+}
+
+static void wait_landed(int fd, unsigned s0, int need_new) {
+    long long deadline = now_ms() + WAIT_TIMEOUT_MS;
+    for (;;) {
+        unsigned s, c;
+        if (read_counts(fd, &s, &c) < 0) {
+            fprintf(stderr, "chiappa-eink-show: refresh_count unreadable, not waiting\n");
+            return;
+        }
+        if ((!need_new || (int)(s - s0) > 0) && c == s)
+            return;
+        long long left = deadline - now_ms();
+        if (left <= 0) {
+            fprintf(stderr, "chiappa-eink-show: no completed refresh after %d ms, giving up\n",
+                    WAIT_TIMEOUT_MS);
+            return;
+        }
+        struct pollfd p = { .fd = fd, .events = POLLPRI | POLLERR };
+        poll(&p, 1, (int)left);
+    }
+}
+
 int main(int argc, char **argv) {
+    int wait = 0;
+    if (argc > 1 && strcmp(argv[1], "--wait") == 0) {
+        wait = 1;
+        argv++;
+        argc--;
+    }
     if (argc < 2) {
-        fprintf(stderr, "usage: %s <file> [waveform]\n", argv[0]);
+        fprintf(stderr, "usage: %s [--wait] <file> [waveform]\n", argv[0]);
         return 2;
     }
     g_w = env_dim("SWTFB_WIDTH");
@@ -88,32 +135,62 @@ int main(int argc, char **argv) {
     }
     close(in);
 
+    uint16_t *px;
+    if ((size_t)st.st_size == SZ) {
+        px = (uint16_t *)img;
+        img = NULL;
+    } else {
+        px = malloc(SZ);
+        if (!px) { perror("malloc"); return 1; }
+        if ((size_t)st.st_size == NPX * 3) { /* RGB888 → RGB565 */
+            for (size_t i = 0; i < NPX; i++)
+                px[i] = rgb565(img[i * 3], img[i * 3 + 1], img[i * 3 + 2]);
+        } else { /* grayscale → RGB565 */
+            for (size_t i = 0; i < NPX; i++) px[i] = gray565(img[i]);
+        }
+    }
+    free(img);
+
     /* Map the shared framebuffer and write the frame. */
     int fd = open("/dev/shm/swtfb", O_RDWR);
     if (fd < 0) { perror("open /dev/shm/swtfb (is einkbridge running?)"); return 1; }
-    uint16_t *fb = mmap(NULL, SZ, PROT_WRITE, MAP_SHARED, fd, 0);
+    uint16_t *fb = mmap(NULL, SZ, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
     if (fb == MAP_FAILED) { perror("mmap"); return 1; }
     close(fd);
 
-    if ((size_t)st.st_size == SZ) {
-        memcpy(fb, img, SZ);
-    } else if ((size_t)st.st_size == NPX * 3) { /* RGB888 → RGB565 */
-        for (size_t i = 0; i < NPX; i++)
-            fb[i] = rgb565(img[i * 3], img[i * 3 + 1], img[i * 3 + 2]);
-    } else { /* grayscale → RGB565 */
-        for (size_t i = 0; i < NPX; i++) fb[i] = gray565(img[i]);
-    }
+    int identical = wait && memcmp(fb, px, SZ) == 0;
+    if (!identical) memcpy(fb, px, SZ);
     munmap(fb, SZ);
-    free(img);
+    free(px);
+
+    int wfd = -1;
+    unsigned s0 = 0, c0;
+    if (wait) {
+        const char *p = getenv("SWTFB_REFRESH_COUNT");
+        if (p && *p) wfd = open(p, O_RDONLY | O_CLOEXEC);
+        if (wfd < 0 || read_counts(wfd, &s0, &c0) < 0) {
+            fprintf(stderr, "chiappa-eink-show: no refresh_count (SWTFB_REFRESH_COUNT=%s), not waiting\n",
+                    p ? p : "");
+            if (wfd >= 0) close(wfd);
+            wfd = -1;
+        }
+    }
 
     /* Trigger a full-frame refresh. */
-    int s = socket(AF_UNIX, SOCK_STREAM, 0);
-    if (s < 0) { perror("socket"); return 1; }
-    struct sockaddr_un a = { .sun_family = AF_UNIX };
-    strncpy(a.sun_path, "/tmp/swtfb.ipc", sizeof(a.sun_path) - 1);
-    if (connect(s, (struct sockaddr *)&a, sizeof(a)) < 0) { perror("connect ipc"); return 1; }
-    update_t u = { { 0, 0, (uint32_t)g_w, (uint32_t)g_h }, waveform, 0 };
-    if (write(s, &u, sizeof(u)) != (ssize_t)sizeof(u)) { perror("write update"); return 1; }
-    close(s);
+    if (!identical || wfd < 0) {
+        int s = socket(AF_UNIX, SOCK_STREAM, 0);
+        if (s < 0) { perror("socket"); return 1; }
+        struct sockaddr_un a = { .sun_family = AF_UNIX };
+        strncpy(a.sun_path, "/tmp/swtfb.ipc", sizeof(a.sun_path) - 1);
+        if (connect(s, (struct sockaddr *)&a, sizeof(a)) < 0) { perror("connect ipc"); return 1; }
+        update_t u = { { 0, 0, (uint32_t)g_w, (uint32_t)g_h }, waveform, 0 };
+        if (write(s, &u, sizeof(u)) != (ssize_t)sizeof(u)) { perror("write update"); return 1; }
+        close(s);
+    }
+
+    if (wfd >= 0) {
+        wait_landed(wfd, s0, !identical);
+        close(wfd);
+    }
     return 0;
 }

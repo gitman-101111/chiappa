@@ -40,6 +40,10 @@ socket — no vendor libraries needed on the client side:
 
 - **`/dev/shm/swtfb`** — 954×1696×2 bytes, RGB565, world-writable.
 - **`/tmp/swtfb.ipc`** — clients send `struct swtfb_update { rect{top,left,width,height}; waveform; flags; }`.
+  With `flags` bit 31 set, the bridge replies one byte once it has copied the
+  rect out of the shared memory (the client may then overwrite it).
+- The bridge re-creates `/dev/shm/swtfb` each time it starts: long-lived
+  clients re-map it after a reconnect (the KOReader shim does).
 
 `einkbridge` copies the dirty rectangle into its QML surface and renders it
 through the vendor engine, which picks the waveform (color content uses the

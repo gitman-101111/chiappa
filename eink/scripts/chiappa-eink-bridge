@@ -5,14 +5,21 @@
 # fails to initialize with "Couldn't create signalfd socketpair".
 HERE=/opt/eink
 
-# Kill anything holding the DRM device open — stale from previous unclean exits
+cards=
+for c in /sys/class/drm/card[0-9]*; do
+    case "${c##*/}" in *-*) continue ;; esac # connectors (card0-LVDS-1)
+    [ "$(basename "$(readlink -f "$c/device")")" = vkms ] && continue
+    cards="$cards /dev/dri/${c##*/}"
+done
+
+# Kill anything holding the panel card open — stale from previous unclean exits
 for pid in $(ls /proc 2>/dev/null | grep '^[0-9]'); do
     fddir=/proc/$pid/fd
     [ -d "$fddir" ] || continue
     for fd in $fddir/*; do
         target=$(readlink "$fd" 2>/dev/null)
-        case "$target" in
-            */dri/*)
+        case " $cards " in
+            *" $target "*)
                 kill -9 "$pid" 2>/dev/null
                 break
                 ;;

@@ -14,7 +14,8 @@
 // The vendor bbnsm driver REPLAYS the wake press as an input event on resume
 // ("never miss a press"), so a naive daemon re-suspends immediately on wake.
 // States:
-//   AWAKE      press → Suspend() → SUSPENDING
+//   AWAKE      press → Suspend() → SUSPENDING; a suspend started by anyone
+//              else (PrepareForSleep(true)) → SUSPENDING too
 //   SUSPENDING input discarded (release chatter, presses while the sleep
 //              screen draws); PrepareForSleep(false) → RESUME_DEBOUNCE
 //   RESUME_DEBOUNCE input discarded for a short beat (the replayed wake-press
@@ -127,7 +128,7 @@ static int drain_input(int fd) {
     return trigger;
 }
 
-static void request_suspend(sd_bus *bus) {
+static int request_suspend(sd_bus *bus) {
     sd_bus_error err = SD_BUS_ERROR_NULL;
     int r = sd_bus_call_method(bus,
                                "org.freedesktop.login1", "/org/freedesktop/login1",
@@ -137,15 +138,23 @@ static void request_suspend(sd_bus *bus) {
         fprintf(stderr, "chiappa-powerkey: Suspend() failed: %s\n",
                 err.message ? err.message : strerror(-r));
     sd_bus_error_free(&err);
+    return r;
 }
 
+// PrepareForSleep(true) = a suspend is starting, whoever requested it;
 // PrepareForSleep(false) = resumed (or the sleep attempt concluded).
+static int sleep_edge = 0;
 static int resumed_edge = 0;
 static int on_prepare_for_sleep(sd_bus_message *m, void *userdata, sd_bus_error *ret_error) {
     (void)userdata; (void)ret_error;
     int start;
-    if (sd_bus_message_read(m, "b", &start) >= 0 && !start)
-        resumed_edge = 1;
+    if (sd_bus_message_read(m, "b", &start) >= 0) {
+        if (start) {
+            sleep_edge = 1;
+            resumed_edge = 0; // any earlier resume edge is stale
+        } else
+            resumed_edge = 1;
+    }
     return 0;
 }
 
@@ -186,6 +195,10 @@ int main(void) {
     fds[bus_idx] = (struct pollfd){sd_bus_get_fd(bus), POLLIN, 0};
 
     for (;;) {
+        // A synchronous Suspend() call reads incoming signals into sd-bus's
+        // queue, where they no longer wake poll(); drain it first.
+        while (sd_bus_process(bus, NULL) > 0) {}
+
         fds[bus_idx].fd = sd_bus_get_fd(bus);
         fds[bus_idx].events = sd_bus_get_events(bus) >= 0 ? (short)sd_bus_get_events(bus) : POLLIN;
 
@@ -195,6 +208,7 @@ int main(void) {
         else if (st == SUSPENDING)
             timeout = (int)(SUSPENDING_TIMEOUT_MS - (now_ms() - state_since));
         if (timeout < 0 && st != AWAKE) timeout = 0;
+        if (sleep_edge || (resumed_edge && st == SUSPENDING)) timeout = 0;
 
         int r = poll(fds, nfds, timeout);
         if (r < 0 && errno != EINTR) {
@@ -210,10 +224,18 @@ int main(void) {
             pressed |= drain_input(lid_fd);
         long long t = now_ms();
 
+        if (sleep_edge) {
+            sleep_edge = 0;
+            if (st != SUSPENDING) {
+                st = SUSPENDING;
+                state_since = t;
+                pressed = 0;
+            }
+        }
+
         switch (st) {
         case AWAKE:
-            if (pressed) {
-                request_suspend(bus);
+            if (pressed && request_suspend(bus) >= 0) {
                 resumed_edge = 0;
                 st = SUSPENDING;
                 state_since = t;
@@ -238,8 +260,7 @@ int main(void) {
             // Discard the replayed wake-press burst, then re-arm — or, if
             // this wake was the cover closing, go straight back to sleep.
             if (t - state_since >= RESUME_DEBOUNCE_MS) {
-                if (lid_closed(lid_fd)) {
-                    request_suspend(bus);
+                if (lid_closed(lid_fd) && request_suspend(bus) >= 0) {
                     resumed_edge = 0;
                     st = SUSPENDING;
                 } else {

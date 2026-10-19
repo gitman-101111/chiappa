@@ -24,7 +24,7 @@ Known integrations built on this layer:
 | **Charger** | MAX77818 |
 | **Frontlight** | AW99703 (I2C, PWM) |
 | **Accelerometer** | ST LIS2DW12 (I2C) |
-| **Kernel** | mainline Linux 7.2 + the [`kernel/`](kernel/) series (the vendor OS runs an NXP BSP fork of 6.12.49, `linux-imx-rm`) |
+| **Kernel** | latest stable mainline Linux + the [`kernel/`](kernel/) series (the vendor OS runs an NXP BSP fork of 6.12.49, `linux-imx-rm`) |
 | **Bootloader** | U-Boot 2025.04 (NXP ELE / AHAB) |
 | **HW revisions** | DTBs for rev F–K; all six are byte-identical in current firmware |
 | **Vendor OS** | Codex Linux 5.6 / image 3.27.1.0 (Yocto scarthgap) |
@@ -148,8 +148,9 @@ chiappa/
 
 ### 1. Kernel
 
-Mainline Linux (the series is validated on **7.2.10** and meant to follow the
-latest stable kernel) plus the patch series in [`kernel/`](kernel/): apply `0001-…` to `0016-…` in order, build with
+The latest stable mainline Linux plus the patch series in
+[`kernel/`](kernel/): apply the `0*.patch` files in order (skipping `0003`
+on a tree that already has the i.MX93 PDFC driver), build with
 `kernel/config-chiappa-mainline.aarch64` as your complete `.config` (it is
 generated from `kernel/chiappa-mainline.config` by `regenerate-config.sh`;
 do not run `olddefconfig` on the fragment alone, it drops `CONFIG_ARCH_MXC`

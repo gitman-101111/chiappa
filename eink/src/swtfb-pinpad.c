@@ -10,9 +10,15 @@
  * no lock). This is an access deterrent, NOT encryption: the data on disk is
  * readable by anyone with SDP or physical eMMC access.
  *
- * There is no submit key: the entry is verified after every digit from
- * MIN_PIN on and unlocks on match. Reaching MAX_PIN without a match clears
- * the entry, shows a fail mark, and adds a 2 s delay after every 3rd failure.
+ * There is no submit key: the entry is verified once the stored length is
+ * reached and unlocks on match; a miss clears the entry and shows a fail
+ * mark. From the 3rd consecutive miss on, taps are ignored for an escalating
+ * delay (5 s doubling, capped at 5 min), with nothing drawn; the count
+ * persists in <pin-file>.fails across pad runs and reboots.
+ *
+ * Exit: 0 = unlocked or no PIN set; 2 = usage/env error; 3 = could not run
+ * (bridge or touch device still unavailable after WAIT_S) — the caller
+ * fails open rather than bricking the UI.
  *
  * Rendering: compact centered 3x4 grid (1-9 / 0 / backspace) as hairline
  * circles with seven-segment digits; entry dots above. Keypresses update
@@ -32,11 +38,16 @@
 #include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <limits.h>
+#include <poll.h>
+#include <signal.h>
 #include <time.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/inotify.h>
+#include <sys/ioctl.h>
 #include <sys/mman.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
@@ -45,9 +56,16 @@
 #include <linux/input.h>
 
 #define SHM_PATH "/dev/shm/swtfb"
-#define IPC_PATH "/tmp/swtfb.ipc"
+#define IPC_DIR  "/tmp"
+#define IPC_PATH IPC_DIR "/swtfb.ipc"
 #define MAX_PIN 12
 #define MIN_PIN 4
+
+#define EXIT_CANNOT_RUN 3
+#define WAIT_S 60
+#define FREE_FAILS 2
+#define BACKOFF_BASE_S 5
+#define BACKOFF_MAX_S 300
 
 #define WF_GC16 2
 #define WF_DU   1
@@ -76,9 +94,63 @@ static int env_dim(const char *name) {
     return n;
 }
 
+static int bridge_lost;
+
 static void refresh(rect_t r, uint32_t wf) {
     update_t u = { r, wf, 0 };
-    if (write(ipc, &u, sizeof u) != (ssize_t)sizeof u) { /* bridge gone */ }
+    if (send(ipc, &u, sizeof u, MSG_NOSIGNAL) != (ssize_t)sizeof u)
+        bridge_lost = 1;
+}
+
+static long long now_ms(void) {
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (long long)ts.tv_sec * 1000 + ts.tv_nsec / 1000000;
+}
+
+static int wait_for(const char *dir, int (*attempt)(void), const char *what) {
+    int in = inotify_init1(IN_CLOEXEC | IN_NONBLOCK);
+    if (in >= 0) inotify_add_watch(in, dir, IN_CREATE | IN_MOVED_TO | IN_ATTRIB);
+    long long deadline = now_ms() + WAIT_S * 1000LL;
+    int ok, warned = 0;
+    while (!(ok = attempt() == 0)) {
+        long long left = deadline - now_ms();
+        if (left <= 0) break;
+        if (!warned++) fprintf(stderr, "swtfb-pinpad: waiting for %s\n", what);
+        if (in < 0) { usleep(500000); continue; }
+        struct pollfd p = { in, POLLIN, 0 };
+        if (poll(&p, 1, (int)left) > 0) {
+            char buf[4096];
+            while (read(in, buf, sizeof buf) > 0) {}
+        }
+    }
+    if (in >= 0) close(in);
+    return ok ? 0 : -1;
+}
+
+static int try_bridge(void) {
+    size_t sz = (size_t)W * H * 2;
+    int s = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
+    if (s < 0) return -1;
+    struct sockaddr_un a = { .sun_family = AF_UNIX };
+    strncpy(a.sun_path, IPC_PATH, sizeof(a.sun_path) - 1);
+    if (connect(s, (struct sockaddr *)&a, sizeof a) < 0) { close(s); return -1; }
+    int fd = open(SHM_PATH, O_RDWR | O_CLOEXEC);
+    struct stat st;
+    if (fd < 0 || fstat(fd, &st) < 0 || (size_t)st.st_size < sz) {
+        if (fd >= 0) close(fd);
+        close(s);
+        return -1;
+    }
+    uint16_t *m = mmap(NULL, sz, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+    close(fd);
+    if (m == MAP_FAILED) { close(s); return -1; }
+    if (fb) munmap(fb, sz);
+    fb = m;
+    if (ipc >= 0) close(ipc);
+    ipc = s;
+    bridge_lost = 0;
+    return 0;
 }
 
 static void fill(int x, int y, int w, int h, uint16_t c) {
@@ -217,7 +289,7 @@ static void draw_all(void) {
 }
 
 /* ── touch input ────────────────────────────────────────────────────────── */
-static int t_fd = -1;
+static int t_fd = -1, pen_fd = -1;
 static int t_minx, t_maxx, t_miny, t_maxy;
 static int mt_slots = 0, cur_slot = 0; /* MT protocol B slot state */
 
@@ -244,6 +316,7 @@ static int open_touch(void) {
     unsigned long absbit[(ABS_MAX / (8 * sizeof(long))) + 1];
     unsigned long keybit[(KEY_MAX / (8 * sizeof(long))) + 1];
     int fd = -1;
+    if (pen_fd >= 0) { close(pen_fd); pen_fd = -1; }
     while ((e = readdir(d))) {
         if (strncmp(e->d_name, "event", 5)) continue;
         snprintf(path, sizeof path, "/dev/input/%s", e->d_name);
@@ -277,20 +350,31 @@ static int open_touch(void) {
             fd = f;
             continue; /* keep scanning: the pen may come after the touch dev */
         }
-        if (keybit[BTN_TOOL_PEN / (8 * sizeof(long))] &
-            (1UL << (BTN_TOOL_PEN % (8 * sizeof(long))))) {
+        if (pen_fd < 0 && (keybit[BTN_TOOL_PEN / (8 * sizeof(long))] &
+                           (1UL << (BTN_TOOL_PEN % (8 * sizeof(long)))))) {
             if (debug) {
                 char nm[80] = "?";
                 ioctl(f, EVIOCGNAME(sizeof nm), nm);
                 fprintf(stderr, "swtfb-pinpad: grabbing pen %s (%s)\n", path, nm);
             }
             ioctl(f, EVIOCGRAB, 1);
-            continue; /* fd intentionally held open, never read */
+            pen_fd = f;
+            continue;
         }
         close(f);
     }
     closedir(d);
     return fd;
+}
+
+static int try_touch(void) {
+    if (t_fd >= 0) { close(t_fd); t_fd = -1; }
+    t_fd = open_touch();
+    if (t_fd < 0 || t_maxx <= t_minx || t_maxy <= t_miny) {
+        if (t_fd >= 0) { close(t_fd); t_fd = -1; }
+        return -1;
+    }
+    return 0;
 }
 
 /* Key hit at panel coords, or -1. */
@@ -317,11 +401,20 @@ static int t_x = -1, t_y = -1;
  * return the key hit (or -1), then swallow events until the contact lifts.
  * Registration at SYN, not at the down event: the packet's own X/Y must be
  * consumed first (queue-consistent even under event backlog). */
+static int read_ev(struct input_event *ev) {
+    for (;;) {
+        ssize_t r = read(t_fd, ev, sizeof *ev);
+        if (r == (ssize_t)sizeof *ev) return 0;
+        if (r < 0 && errno == EINTR) continue;
+        return -1;
+    }
+}
+
 static int read_tap(void) {
     struct input_event ev;
     int down = 0;
     for (;;) {
-        if (read(t_fd, &ev, sizeof ev) != (ssize_t)sizeof ev) return -1;
+        if (read_ev(&ev) < 0) return -2;
         if (ev.type == EV_ABS && ev.code == ABS_MT_SLOT) {
             cur_slot = ev.value;
         } else if (ev.type == EV_ABS && ev.code == ABS_MT_TRACKING_ID) {
@@ -338,7 +431,7 @@ static int read_tap(void) {
             if (debug)
                 fprintf(stderr, "swtfb-pinpad: tap (%d,%d) -> key %d\n", t_x, t_y, k);
             /* swallow until lift so a held finger is one keypress */
-            while (read(t_fd, &ev, sizeof ev) == (ssize_t)sizeof ev) {
+            while (read_ev(&ev) == 0) {
                 if ((ev.type == EV_ABS && ev.code == ABS_MT_TRACKING_ID && ev.value < 0) ||
                     (ev.type == EV_KEY && ev.code == BTN_TOUCH && ev.value == 0))
                     break;
@@ -350,9 +443,65 @@ static int read_tap(void) {
     }
 }
 
+/* ── brute-force backoff ────────────────────────────────────────────────── */
+
+static int write_atomic(const char *path, const char *data) {
+    char tmp[PATH_MAX];
+    if (snprintf(tmp, sizeof tmp, "%s.XXXXXX", path) >= (int)sizeof tmp) return -1;
+    int fd = mkstemp(tmp);
+    if (fd < 0) return -1;
+    size_t len = strlen(data);
+    if (write(fd, data, len) != (ssize_t)len || fsync(fd) < 0) {
+        close(fd);
+        unlink(tmp);
+        return -1;
+    }
+    close(fd);
+    if (rename(tmp, path) < 0) { unlink(tmp); return -1; }
+    return 0;
+}
+
+static char fails_path[PATH_MAX];
+static int fails;
+static time_t locked_until;
+
+static int backoff_s(int f) {
+    if (f <= FREE_FAILS) return 0;
+    int k = f - FREE_FAILS - 1;
+    if (k >= 7) return BACKOFF_MAX_S;
+    int s = BACKOFF_BASE_S << k;
+    return s > BACKOFF_MAX_S ? BACKOFF_MAX_S : s;
+}
+
+static void load_fails(void) {
+    FILE *f = fopen(fails_path, "r");
+    long long until = 0;
+    if (f) {
+        if (fscanf(f, "%d %lld", &fails, &until) != 2) fails = 0, until = 0;
+        fclose(f);
+    }
+    if (fails < 0) fails = 0;
+    time_t now = time(NULL);
+    locked_until = (time_t)until;
+    if (locked_until > now + BACKOFF_MAX_S) locked_until = now + BACKOFF_MAX_S;
+}
+
+static void save_fails(void) {
+    char buf[64];
+    snprintf(buf, sizeof buf, "%d %lld\n", fails, (long long)locked_until);
+    if (write_atomic(fails_path, buf) < 0 && debug)
+        fprintf(stderr, "swtfb-pinpad: cannot persist fail count: %s\n", strerror(errno));
+}
+
+static int wait_left(void) {
+    time_t now = time(NULL);
+    return locked_until > now ? (int)(locked_until - now) : 0;
+}
+
 /* ── main ───────────────────────────────────────────────────────────────── */
 int main(int argc, char **argv) {
     debug = getenv("SWTFB_PINPAD_DEBUG") != NULL;
+    signal(SIGPIPE, SIG_IGN);
 
     if (argc == 4 && !strcmp(argv[1], "--set")) {
         size_t len = strlen(argv[3]);
@@ -368,14 +517,14 @@ int main(int argc, char **argv) {
         if (!salt) { perror("crypt_gensalt"); return 1; }
         char *hash = crypt(argv[3], salt);
         if (!hash || hash[0] == '*') { perror("crypt"); return 1; }
-        FILE *f = fopen(argv[2], "w");
-        if (!f) { perror(argv[2]); return 1; }
         /* line 1: digit count (lets the pad verify + clear at the exact
          * length, vendor-style — this is not a meaningful secret). line 2:
          * the salted hash. */
-        fprintf(f, "%zu\n%s\n", len, hash);
-        fclose(f);
-        chmod(argv[2], 0600);
+        char buf[512];
+        snprintf(buf, sizeof buf, "%zu\n%s\n", len, hash);
+        if (write_atomic(argv[2], buf) < 0) { perror(argv[2]); return 1; }
+        snprintf(fails_path, sizeof fails_path, "%s.fails", argv[2]);
+        unlink(fails_path);
         printf("swtfb-pinpad: PIN set in %s\n", argv[2]);
         return 0;
     }
@@ -387,7 +536,7 @@ int main(int argc, char **argv) {
 
     /* pin file is two lines: digit count, then the salted hash. Anything
      * else (missing, malformed) means no valid PIN → no lock. */
-    char l1[256], stored[256];
+    char l1[256], stored[256] = "";
     int pin_len = 0;
     FILE *pf = fopen(argv[1], "r");
     if (!pf) return 0;
@@ -398,23 +547,17 @@ int main(int argc, char **argv) {
     fclose(pf);
     if (pin_len < MIN_PIN || pin_len > MAX_PIN || stored[0] != '$')
         return 0;
+    if (snprintf(fails_path, sizeof fails_path, "%s.fails", argv[1]) >= (int)sizeof fails_path)
+        return 2;
+    load_fails();
 
     W = env_dim("SWTFB_WIDTH");
     H = env_dim("SWTFB_HEIGHT");
     layout();
 
-    int fbfd = open(SHM_PATH, O_RDWR);
-    if (fbfd < 0) { perror("swtfb-pinpad: open " SHM_PATH); return 1; }
-    fb = mmap(NULL, (size_t)W * H * 2, PROT_WRITE, MAP_SHARED, fbfd, 0);
-    if (fb == MAP_FAILED) { perror("swtfb-pinpad: mmap"); return 1; }
-    close(fbfd);
-
-    ipc = socket(AF_UNIX, SOCK_STREAM, 0);
-    struct sockaddr_un a = { .sun_family = AF_UNIX };
-    strncpy(a.sun_path, IPC_PATH, sizeof(a.sun_path) - 1);
-    if (connect(ipc, (struct sockaddr *)&a, sizeof a) < 0) {
-        perror("swtfb-pinpad: connect " IPC_PATH);
-        return 1;
+    if (wait_for(IPC_DIR, try_bridge, "the e-ink bridge") < 0) {
+        fprintf(stderr, "swtfb-pinpad: no e-ink bridge after %d s — cannot lock\n", WAIT_S);
+        return EXIT_CANNOT_RUN;
     }
 
 #ifdef PREVIEW_ONLY
@@ -424,10 +567,10 @@ int main(int argc, char **argv) {
     return 0;
 #endif
 
-    t_fd = open_touch();
-    if (t_fd < 0) {
-        fprintf(stderr, "swtfb-pinpad: no touch device — cannot lock, letting boot proceed\n");
-        return 0;
+    draw_all();
+    if (wait_for("/dev/input", try_touch, "the touch device") < 0) {
+        fprintf(stderr, "swtfb-pinpad: no touch device after %d s — cannot lock\n", WAIT_S);
+        return EXIT_CANNOT_RUN;
     }
     /* Seed the persisted position from the (quiescent) slot state, covering a
      * first tap whose coordinates the kernel suppresses as unchanged. */
@@ -437,20 +580,38 @@ int main(int argc, char **argv) {
         if ((v = mt_slot_val(ABS_MT_POSITION_Y, cur_slot)) >= 0) t_y = scale_y(v);
     }
 
-    /* Snapshot the frame the pad paints over and restore it on unlock: the
-     * reader app is not told a suspend happened (button-path suspends bypass
-     * it), so nothing else repaints — without this the dead pad image stays
-     * on the panel while the app runs live underneath. */
-    uint16_t *saved = malloc((size_t)W * H * 2);
-    if (saved) memcpy(saved, fb, (size_t)W * H * 2);
-
     char pin[MAX_PIN + 1];
-    int n = 0, fails = 0, fail_flag = 0, flashed = -1;
-    draw_all();
+    int n = 0, fail_flag = 0, flashed = -1;
     time_t last = time(NULL);
     for (;;) {
-        int k = read_tap();
-        if (k < 0) continue;
+        if (bridge_lost) {
+            if (wait_for(IPC_DIR, try_bridge, "the e-ink bridge") < 0) {
+                fprintf(stderr, "swtfb-pinpad: e-ink bridge gone for %d s — cannot lock\n", WAIT_S);
+                return EXIT_CANNOT_RUN;
+            }
+            draw_all();
+            n = 0; fail_flag = 0; flashed = -1;
+        }
+
+        struct pollfd p[2] = { { t_fd, POLLIN, 0 }, { ipc, POLLIN, 0 } };
+        if (poll(p, 2, -1) < 0) {
+            if (errno == EINTR) continue;
+            perror("swtfb-pinpad: poll");
+            return EXIT_CANNOT_RUN;
+        }
+        if (p[1].revents) { bridge_lost = 1; continue; }
+        if (!p[0].revents) continue;
+
+        int k = (p[0].revents & (POLLERR | POLLHUP | POLLNVAL)) ? -2 : read_tap();
+        if (k == -2) {
+            fprintf(stderr, "swtfb-pinpad: touch device lost, reopening\n");
+            if (wait_for("/dev/input", try_touch, "the touch device") < 0) {
+                fprintf(stderr, "swtfb-pinpad: no touch device after %d s — cannot lock\n", WAIT_S);
+                return EXIT_CANNOT_RUN;
+            }
+            continue;
+        }
+        if (k < 0 || wait_left() > 0) continue;
 
         /* A tap after a long idle → the panel may have been blanked by an
          * external refresh; the pad only repaints the dots band per key, so
@@ -471,20 +632,20 @@ int main(int argc, char **argv) {
             if (n == pin_len) {           /* full entry: verify + clear */
                 pin[n] = 0;
                 char *h = crypt(pin, stored);
+                int match = h && !strcmp(h, stored);
+                memset(pin, 0, sizeof pin);
                 if (debug)
-                    fprintf(stderr, "swtfb-pinpad: verify -> %s\n",
-                            (h && !strcmp(h, stored)) ? "MATCH" : "no");
-                if (h && !strcmp(h, stored)) {
-                    memset(pin, 0, sizeof pin);
-                    if (saved) {
-                        memcpy(fb, saved, (size_t)W * H * 2);
-                        refresh((rect_t){0, 0, (uint32_t)W, (uint32_t)H}, WF_GC16);
-                    }
+                    fprintf(stderr, "swtfb-pinpad: verify -> %s\n", match ? "MATCH" : "no");
+                if (match) {
+                    if (fails) unlink(fails_path);
                     return 0;
                 }
                 n = 0;
                 fail_flag = 1;
-                if (++fails % 3 == 0) sleep(2);
+                fails++;
+                int b = backoff_s(fails);
+                locked_until = b ? time(NULL) + b : 0;
+                save_fails();
             }
         } else if (k == 11) {              /* backspace */
             if (n > 0) n--;

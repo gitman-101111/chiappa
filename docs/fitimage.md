@@ -65,9 +65,10 @@ is skipped, so an **unsigned** FIT image will boot fine.
 ### 1. Build the kernel
 
 ```sh
-# Mainline tarball (the version the series in kernel/ is pinned to)
-tar -xf linux-7.2.10.tar.xz && cd linux-7.2.10
+# Latest stable mainline tarball (what the series in kernel/ follows)
+tar -xf linux-<version>.tar.xz && cd linux-<version>
 git init -q && git add -A && git commit -qm pristine
+# Skip 0003 if drivers/gpu/drm/bridge/imx/imx93-pdfc.c already exists
 git am /path/to/chiappa/kernel/0*.patch
 
 # The complete config is used as-is

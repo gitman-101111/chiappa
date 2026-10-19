@@ -19,7 +19,7 @@ Co-Authored-By: Claude Fable 5.1 <noreply@anthropic.com>
  drivers/power/supply/Kconfig              |   16 +
  drivers/power/supply/Makefile             |    2 +
  drivers/power/supply/max77818-charger.c   | 1202 +++++++++++++++
- drivers/power/supply/max77818_battery.c   | 1681 +++++++++++++++++++++
+ drivers/power/supply/max77818_battery.c   | 1687 +++++++++++++++++++++
  drivers/power/supply/power_supply_sysfs.c |   11 +
  drivers/regulator/Kconfig                 |    8 +
  drivers/regulator/Makefile                |    1 +
@@ -27,7 +27,7 @@ Co-Authored-By: Claude Fable 5.1 <noreply@anthropic.com>
  include/linux/mfd/max77818/max77818.h     |   58 +
  include/linux/power/max17042_battery.h    |   21 +
  include/linux/power_supply.h              |   12 +
- 14 files changed, 3412 insertions(+)
+ 14 files changed, 3418 insertions(+)
  create mode 100644 drivers/mfd/max77818.c
  create mode 100644 drivers/power/supply/max77818-charger.c
  create mode 100644 drivers/power/supply/max77818_battery.c
@@ -1597,10 +1597,10 @@ index 000000000..15fa507e7
 +MODULE_AUTHOR("TaiEup Kim <clark.kim@maximintegrated.com>");
 diff --git a/drivers/power/supply/max77818_battery.c b/drivers/power/supply/max77818_battery.c
 new file mode 100644
-index 000000000..e77d41672
+index 000000000..384c6a407
 --- /dev/null
 +++ b/drivers/power/supply/max77818_battery.c
-@@ -0,0 +1,1681 @@
+@@ -0,0 +1,1687 @@
 +/*
 + * Fuel gauge driver for Maxim 77818
 + *  Note that Maxim 77818 is mfd and this is its subdevice.
@@ -2735,20 +2735,26 @@ index 000000000..e77d41672
 +	if (val & STATUS_DSOCI) {
 +		u32 repsoc = 0;
 +		int err;
-+		union power_supply_propval pval;
++		union power_supply_propval pval, cur = { .intval = -1 };
 +
 +		/* Clear alert */
 +		regmap_update_bits(chip->regmap, MAX17042_STATUS, STATUS_DSOCI, 0);
 +
-+		/* Force shutdown on critical capacity when battery is present */
++		/*
++		 * Force shutdown on critical capacity when battery is present and
++		 * losing charge: a step up while charging from below the threshold
++		 * must not power the device off.
++		 */
 +		power_supply_get_property(psy, POWER_SUPPLY_PROP_PRESENT, &pval);
++		power_supply_get_property(psy, POWER_SUPPLY_PROP_CURRENT_AVG, &cur);
 +		err = regmap_read(chip->regmap, MAX17042_RepSOC, &repsoc);
 +		if (err != 0)
 +			dev_err(chip->dev, "Failed to read repsoc: %d\n", err);
 +		else
 +			dev_info(chip->dev, "Battery SOC change %d\n", repsoc >> 8);
 +
-+		if ((repsoc >> 8) < chip->pdata->critical_soc && pval.intval == 1) {
++		if (!err && (repsoc >> 8) < chip->pdata->critical_soc &&
++		    pval.intval == 1 && cur.intval < 0) {
 +			dev_err(chip->dev, "Battery capacity critical. repsoc: %x\n", repsoc);
 +			__hw_protection_trigger("Battery critical capacity", 10000, HWPROT_ACT_SHUTDOWN);
 +		}

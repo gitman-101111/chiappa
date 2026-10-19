@@ -64,11 +64,13 @@
 #include <string.h>
 #include <sys/mman.h>
 #include <sys/socket.h>
+#include <sys/stat.h>
 #include <sys/un.h>
 #include <unistd.h>
 
-#define PANEL_W    954
-#define PANEL_H    1696
+static uint32_t g_panel_w, g_panel_h;
+#define PANEL_W    g_panel_w
+#define PANEL_H    g_panel_h
 #define SHM_PATH   "/dev/shm/swtfb"
 #define IPC_PATH   "/tmp/swtfb.ipc"
 #define LEASE_SOCK "/tmp/vkms-lease.sock"
@@ -76,6 +78,19 @@
 #define POLL_MS    100
 
 #define log(fmt, ...) fprintf(stderr, "[vkms_bridge] " fmt "\n", ##__VA_ARGS__)
+
+static uint32_t env_dim(const char *name)
+{
+    const char *v = getenv(name);
+    int n = v ? atoi(v) : 0;
+    if (n <= 0) {
+        log("%s is unset/invalid — set SWTFB_WIDTH and SWTFB_HEIGHT to the "
+            "panel size in pixels (e.g. 954 and 1696 for the reMarkable "
+            "Paper Pro Move)", name);
+        exit(2);
+    }
+    return (uint32_t)n;
+}
 
 /* ── rm2fb IPC ───────────────────────────────────────────────────────── */
 
@@ -98,7 +113,7 @@ static void send_update(swtfb_rect_t rect)
         uint64_t area = (uint64_t)rect.width * rect.height;
         uint32_t wf = (area * 5 < (uint64_t)PANEL_W * PANEL_H) ? WF_DU : WF_GC16;
         swtfb_update_t m = { rect, wf, 0 };
-        write(s, &m, sizeof(m));
+        if (send(s, &m, sizeof(m), MSG_NOSIGNAL) < 0) {}
     }
     close(s);
 }
@@ -445,6 +460,7 @@ static int wb_capture(wb_ctx_t *ctx)
  * previous frame.  Returns true (and fills *dirty_rect) when anything changed;
  * only the dirty rows are copied into the shared framebuffer. */
 static bool convert_scale(const uint32_t *src, uint32_t src_w, uint32_t src_h,
+                           uint32_t src_stride,
                            uint16_t *dst, uint16_t *tmp, const uint16_t *prev,
                            swtfb_rect_t *dirty_rect)
 {
@@ -452,7 +468,7 @@ static bool convert_scale(const uint32_t *src, uint32_t src_w, uint32_t src_h,
 
     for (uint32_t dy = 0; dy < PANEL_H; dy++) {
         uint32_t sy = (uint32_t)((uint64_t)dy * src_h / PANEL_H);
-        const uint32_t *row = src + (size_t)sy * src_w;
+        const uint32_t *row = src + (size_t)sy * src_stride;
         uint16_t *out = tmp + (size_t)dy * PANEL_W;
         for (uint32_t dx = 0; dx < PANEL_W; dx++) {
             uint32_t sx = (uint32_t)((uint64_t)dx * src_w / PANEL_W);
@@ -491,6 +507,8 @@ static bool convert_scale(const uint32_t *src, uint32_t src_w, uint32_t src_h,
 int main(int argc, char **argv)
 {
     const char *dev = (argc > 1) ? argv[1] : "/dev/dri/card1";
+    g_panel_w = env_dim("SWTFB_WIDTH");
+    g_panel_h = env_dim("SWTFB_HEIGHT");
 
     wb_ctx_t ctx = {};
     if (wb_setup(&ctx, dev) < 0) return 1;
@@ -518,6 +536,8 @@ int main(int argc, char **argv)
     }
     if (shm_fd < 0) { log("einkbridge shm not found after 15 s"); return 1; }
 
+    struct stat shm_st;
+    fstat(shm_fd, &shm_st);
     uint16_t *swtfb = mmap(NULL, SHM_SIZE, PROT_READ | PROT_WRITE, MAP_SHARED, shm_fd, 0);
     close(shm_fd);
     if (swtfb == MAP_FAILED) { perror("mmap swtfb"); return 1; }
@@ -548,9 +568,24 @@ int main(int argc, char **argv)
         }
         err_logged = false;
 
+        struct stat now_st;
+        if (stat(SHM_PATH, &now_st) == 0 &&
+            (now_st.st_ino != shm_st.st_ino || now_st.st_dev != shm_st.st_dev)) {
+            int fd = open(SHM_PATH, O_RDWR | O_CLOEXEC);
+            if (fd >= 0) {
+                if (mmap(swtfb, SHM_SIZE, PROT_READ | PROT_WRITE,
+                         MAP_SHARED | MAP_FIXED, fd, 0) != MAP_FAILED) {
+                    shm_st = now_st;
+                    for (size_t i = 0; i < SHM_SIZE / 2; i++) prev[i] = ~prev[i];
+                    log("einkbridge restarted: shm re-mapped");
+                }
+                close(fd);
+            }
+        }
+
         swtfb_rect_t dirty;
         if (convert_scale((const uint32_t *)ctx.capture.map,
-                          ctx.mode_w, ctx.mode_h,
+                          ctx.mode_w, ctx.mode_h, ctx.capture.pitch / 4,
                           swtfb, tmp, prev, &dirty)) {
             memcpy(prev, tmp, SHM_SIZE);
             send_update(dirty);

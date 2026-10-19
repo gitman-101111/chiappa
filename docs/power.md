@@ -59,7 +59,7 @@ over and over, each attempt resetting the counter early → U-Boot never rolls
 back → the device appears bricked while plugged in. Recovery required the SDP
 slot-switch procedure ([recovery.md](recovery.md)).
 
-## Incident summary (2026-07-02)
+## Incident summary
 
 Device sat "charging" on a 500 mA PC port overnight with the display engine
 running: draw exceeded supply → slow drain from full to 5% → hardware

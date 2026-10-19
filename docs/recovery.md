@@ -32,7 +32,7 @@ revived. Know this before you start flashing.
 - Enter SDP: **long power hold (~30 s) → release → short power hold (~3 s)**.
   The device then enumerates as `2edd:0140 "OC Blank 93"`. USB does not need to be
   (re)connected for the button sequence — you can leave it plugged the whole time.
-  (Observed 2026-07-06; more reliable than a single long hold.)
+  (More reliable than a single long hold.)
 
 ## Good news on re-locking
 
@@ -81,7 +81,7 @@ Confirmed from reMarkable's published U-Boot source (github.com/reMarkable/
 
 ## Fastboot over SDP: the `ucmd` allowlist and the `fastboot_dev` trick
 
-Everything that confused us on 2026-07-05 has a two-line explanation in the
+Everything that confused us during bring-up has a two-line explanation in the
 source (`board/reMarkable/chiappa/chiappa.c:269-302`,
 `drivers/fastboot/fb_fsl/fb_fsl_common.c`):
 

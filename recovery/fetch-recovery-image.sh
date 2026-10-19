@@ -27,10 +27,18 @@ EOF
 fi
 
 mkdir -p "$OUT"
+# 'restore' downloads then FLASHES any connected device; to keep only the files,
+# interrupt after the download or use a download-only subcommand if your
+# rm_recover version has one.
+if [[ "${FLASH_OK:-}" != 1 ]]; then
+  echo "!! rm_recover restore will flash a connected device after downloading."
+  read -r -p "   Continue? Type 'yes' (or set FLASH_OK=1): " ok
+  [[ "$ok" == yes ]] || { echo "aborted"; exit 1; }
+fi
 echo ">> Downloading recovery artifacts into $OUT (TMPDIR pin)…"
-# 'restore' downloads then flashes; if you only want the files, you can interrupt
-# after download, or use a download-only subcommand if your rm_recover version has one.
-TMPDIR="$OUT" "$RM_RECOVER" restore || true
+rc=0
+TMPDIR="$OUT" "$RM_RECOVER" restore || rc=$?
+[[ $rc -eq 0 || $rc -eq 130 ]] || { echo "!! rm_recover failed (exit $rc)" >&2; exit "$rc"; }
 
 echo
 echo ">> Look in $OUT for:"

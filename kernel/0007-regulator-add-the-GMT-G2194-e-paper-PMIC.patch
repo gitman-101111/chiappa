@@ -13,8 +13,8 @@ Co-Authored-By: Claude Fable 5.1 <noreply@anthropic.com>
 ---
  drivers/regulator/Kconfig           |   7 +
  drivers/regulator/Makefile          |   1 +
- drivers/regulator/g2194-regulator.c | 933 ++++++++++++++++++++++++++++
- 3 files changed, 941 insertions(+)
+ drivers/regulator/g2194-regulator.c | 968 ++++++++++++++++++++++++++++
+ 3 files changed, 976 insertions(+)
  create mode 100644 drivers/regulator/g2194-regulator.c
 
 diff --git a/drivers/regulator/Kconfig b/drivers/regulator/Kconfig
@@ -49,10 +49,10 @@ index 134eee274..873999859 100644
  obj-$(CONFIG_REGULATOR_HI6421V530) += hi6421v530-regulator.o
 diff --git a/drivers/regulator/g2194-regulator.c b/drivers/regulator/g2194-regulator.c
 new file mode 100644
-index 000000000..6e39dc304
+index 000000000..9f360c5c3
 --- /dev/null
 +++ b/drivers/regulator/g2194-regulator.c
-@@ -0,0 +1,933 @@
+@@ -0,0 +1,968 @@
 +// SPDX-License-Identifier: GPL-2.0+
 +//
 +// Functions to access G2194 power management chip voltages
@@ -169,6 +169,7 @@ index 000000000..6e39dc304
 +};
 +
 +struct g2194_data {
++	struct device *dev;
 +	struct regmap *regmap;
 +	struct gpio_desc *pgood_gpio;
 +	struct gpio_desc *enable_gpio;
@@ -178,6 +179,10 @@ index 000000000..6e39dc304
 +	struct power_supply *vin_psy;
 +	struct wakeup_source *wakesrc;
 +	atomic_t pmic_enabled;
++	/* The waveform engine enables VCOM for each panel refresh. */
++	atomic_t refresh_started;
++	atomic_t refresh_completed;
++	atomic_t refresh_active;
 +	struct timer_list pre_enable_timer;
 +	struct timer_list vpdd_timer;
 +	struct timer_list xon_disable_timer;
@@ -376,6 +381,10 @@ index 000000000..6e39dc304
 +	} else {
 +		dev_dbg(&rdev->dev, "pgood took %lld us\n",
 +			ktime_to_us(ktime_get()) - ktime_to_us(t0));
++		if (!atomic_xchg(&data->refresh_active, 1)) {
++			atomic_inc(&data->refresh_started);
++			sysfs_notify(&data->dev->kobj, NULL, "refresh_count");
++		}
 +	}
 +
 +	return ret;
@@ -404,6 +413,12 @@ index 000000000..6e39dc304
 +
 +	/* It is always allowed to interrupt the PDD */
 +	atomic_set(&data->pmic_enabled, 0);
++
++	/* Not a refresh without a counted enable (e.g. unused-regulator cleanup) */
++	if (atomic_xchg(&data->refresh_active, 0)) {
++		atomic_inc(&data->refresh_completed);
++		sysfs_notify(&data->dev->kobj, NULL, "refresh_count");
++	}
 +
 +	return 0;
 +}
@@ -701,14 +716,33 @@ index 000000000..6e39dc304
 +	return ret ? ret : count;
 +}
 +
++/*
++ * "<started> <completed>", pollable. completed is read first so a refresh
++ * starting mid-read shows as running, never as idle.
++ */
++static ssize_t refresh_count_show(struct device *dev,
++				  struct device_attribute *attr, char *buf)
++{
++	struct g2194_data *data = dev_get_drvdata(dev);
++	unsigned int completed, started;
++
++	completed = atomic_read(&data->refresh_completed);
++	smp_rmb();
++	started = atomic_read(&data->refresh_started);
++
++	return sysfs_emit(buf, "%u %u\n", started, completed);
++}
++
 +static DEVICE_ATTR_RW(vpdd_length);
 +static DEVICE_ATTR_RO(vpdd_timeout_ms);
 +static DEVICE_ATTR_WO(enable_nowait);
++static DEVICE_ATTR_RO(refresh_count);
 +
 +static struct attribute *g2194_attributes[] = {
 +	&dev_attr_vpdd_length.attr,
 +	&dev_attr_vpdd_timeout_ms.attr,
 +	&dev_attr_enable_nowait.attr,
++	&dev_attr_refresh_count.attr,
 +	NULL,
 +};
 +
@@ -779,6 +813,7 @@ index 000000000..6e39dc304
 +		return -ENOMEM;
 +
 +	dev_set_drvdata(&i2c->dev, data);
++	data->dev = &i2c->dev;
 +
 +	data->regmap = devm_regmap_init_i2c(i2c, &g2194_regmap_config);
 +	if (IS_ERR(data->regmap))

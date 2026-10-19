@@ -4,7 +4,7 @@ Upstream Linux for chiappa: a patch series on top of a stable mainline
 release, a config fragment, and the complete config generated from it. The
 vendor 6.12.49 BSP kernel this replaced lives on the `vendor` branch.
 
-> **Status: runs the full system on hardware** (brought up 2026-10-12/13):
+> **Status: runs the full system on hardware**:
 > display through the PDFC bridge, touch/pen, front light, accelerometer,
 > WiFi, Bluetooth driver, NFC pen charger, MAX77818 charging and fuel gauge,
 > A/B rollback counters, cpufreq, and deep suspend with power-key wake.
@@ -14,12 +14,12 @@ vendor 6.12.49 BSP kernel this replaced lives on the `vendor` branch.
 
 | | |
 |-|-|
-| Validated on | Linux **7.2.10**. The series is meant to follow the latest stable kernel; "Updating the kernel" below covers a patch that stops applying |
-| Series | `0001-…` → `0017-…` in this directory, apply in order with `git am` / `patch -p1`. `0003` backports a driver 7.3 has; drop it there |
+| Tracks | the latest stable kernel; "Updating the kernel" below covers a patch that stops applying |
+| Series | the `0*.patch` files in this directory, applied in order with `git am` / `patch -p1`. Skip `0003` on a tree that already has `drivers/gpu/drm/bridge/imx/imx93-pdfc.c` |
 | Fragment | [`chiappa-mainline.config`](chiappa-mainline.config), merged over `make defconfig` |
 | Config | [`config-chiappa-mainline.aarch64`](config-chiappa-mainline.aarch64) — the complete `.config` to build with |
 | DTB | `freescale/imx93-remarkable-chiappa.dtb` (kernel-tree; the vendor DTB describes vendor bindings and does not boot this kernel) |
-| WiFi | out of tree — NXP `mwifiex` tag `lf-6.18.37-2.1.0` (`moal.ko` + `mlan.ko`) with the patches in [`mwifiex/`](mwifiex/) applied: the `probe_peer` guard, and the by-value cfg80211 cookies of 7.3 (both version-guarded) |
+| WiFi | out of tree — NXP `mwifiex` tag `lf-6.18.37-2.1.0` (`moal.ko` + `mlan.ko`) with the patches in [`mwifiex/`](mwifiex/) applied: the `probe_peer` guard, and cfg80211's switch to by-value cookies (both version-guarded) |
 
 ## What the series carries
 
@@ -33,14 +33,14 @@ PCA9451A PMIC. The series adds what the device needs beyond that:
 |-------|------|--------|
 | `nvmem/snvs_lpgpr` (0001) | i.MX93 BBNSM general-purpose registers (`fsl,imx93-bbnsm-gpr`) — the A/B slot state U-Boot reads. Registers the DT child cells (`add_legacy_fixed_of_cells`) and assembles the byte-wise accesses the nvmem core makes on bit-field cells from whole 32-bit registers | vendor driver's imx93 table entry |
 | `platform/remarkable/lpgpr` (0002) | `/sys/devices/platform/lpgpr` (root slot, error counters, rescue flags); platform-keyring code dropped | vendor, trimmed |
-| `drm/bridge/imx/imx93-pdfc` (0003) | the parallel display format converter driver, backported from 7.3 (one line adapted: 7.2 resets bridge state with `.atomic_reset`): mainline 7.2 has the `nxp,imx93-pdfc` DT node but no driver, and the LCDIF cannot find its bridge without one. **Drop on 7.3 and later** | upstream 7.3 |
+| `drm/bridge/imx/imx93-pdfc` (0003) | the parallel display format converter driver, backported from upstream (one line adapted: older trees reset bridge state with `.atomic_reset`): kernels before it landed have the `nxp,imx93-pdfc` DT node but no driver, and the LCDIF cannot find its bridge without one. **Skip it once the tree has the driver** | upstream 7.3 |
 | `drm/bridge/imx/imx93-pdfc` (0004) | an optional "gpio" pinctrl state that parks the display pads while the output is disabled (the vendor driver did the same, to avoid leakage through the e-paper panel) | this repo |
 | `drm/panel/panel-rm-cumulus` (0005) | the e-paper panel (RGB565 over the 16-bit parallel bus; connector type stays LVDS so userspace still sees `LVDS-1`); `/sys/devices/platform/cumulus-panel/*` rail attributes kept | vendor, ported to `devm_drm_panel_alloc` |
 | `drm/vkms` (0006) | 954×1696 portrait default mode (the clone patch from the vendor tree is already upstream) | this repo |
-| `regulator/g2194` (0007) | EPD bias PMIC (`/sys/bus/i2c/drivers/g2194-regulator/0-0048/vpdd_length` is read by the vendor waveform engine) | vendor, busfreq calls removed |
+| `regulator/g2194` (0007) | EPD bias PMIC (`/sys/bus/i2c/drivers/g2194-regulator/0-0048/vpdd_length` is read by the vendor waveform engine); adds a pollable `refresh_count` (`<started> <completed>`, `sysfs_notify`d at each VCOM edge) so userspace can wait for a frame to land | vendor, busfreq calls removed; `refresh_count` this repo |
 | `mfd`/`power/supply`/`regulator` MAX77818 (0008) | charger + fuel gauge (`max77818-charger`, `max77818_battery` power supplies) | vendor |
 | `usb/chipidea` (0009) | publishes the gadget on the usb_phy OTG descriptor; `fusb303b` reads its state to tell a configured connection from a bare attach, and otherwise leaves the input current at 100 mA | downstream i.MX tree |
-| `usb/typec/fusb303b` (0010) | Type-C port controller; `queue_charging_negotiation` hook | vendor |
+| `usb/typec/fusb303b` (0010) | Type-C port controller; `queue_charging_negotiation` hook | vendor; `power_supply_changed` on each input-limit change this repo |
 | `input/touchscreen/elants_spi` (0011) | Elan touch + pen controller | vendor, busfreq calls removed |
 | `video/backlight/aw99703_bl` (0012) | front light (`rm_frontlight`) | vendor |
 | `mfd`/`gpio`/`regulator`/`platform` SLG46824 (0013) | GreenPAK wake controller and its virtual GPIOs (NFC power enable lives there) | vendor |
@@ -120,16 +120,16 @@ work. When a patch stops applying, or ahead of a planned series bump:
 
 1. Unpack the new tree, `git init` + commit it, then `git am` this
    directory's `*.patch` onto it. Fix whatever does not apply or compile.
-   On 7.3 and later, delete `0003` first: it backports a driver those
-   kernels already have, and the fragment already names its upstream symbol.
+   If the tree already has `drivers/gpu/drm/bridge/imx/imx93-pdfc.c`, delete
+   `0003` first: it backports that driver, and the fragment already names its
+   upstream symbol.
 2. `git format-patch -N --no-signature <pristine>..HEAD` back into this
    directory (delete the old `0*.patch` first).
 3. `./regenerate-config.sh <tree>`; it fails loudly if a fragment option was
    lost to a renamed or removed symbol.
 4. Cross-build `Image modules dtbs` once natively before an emulated
    build.
-5. Flash the inactive slot, run the checklist below, and update the
-   "validated on" version above.
+5. Flash the inactive slot and run the checklist below.
 
 ## Debugging without a UART
 
@@ -154,7 +154,7 @@ armed (do not clear the error counter by hand). Over the USB link, check in
 this order:
 
 1. `cat /proc/device-tree/model` says "reMarkable Chiappa" (the vendor string, which KoReader keys on) and
-   `uname -r` is `7.2.10-chiappa` — the FIT carried the kernel-tree DTB.
+   `uname -r` ends in `-chiappa` — the FIT carried the kernel-tree DTB.
 2. `/sys/devices/platform/lpgpr/root_part` matches the booted slot and the
    errcnt service cleared `root{a,b}_errcnt` after `multi-user.target`.
 3. `dmesg | grep -iE 'lcdif|pdfc|cumulus|g2194'` — the panel must bind
@@ -172,7 +172,7 @@ this order:
    the rollback counters untouched; then compare standby draw against the
    vendor kernel before trusting it overnight.
 
-## Bring-up log (2026-10-12/13)
+## Bring-up log
 
 What the hardware taught, in order, and where each lesson now lives:
 
