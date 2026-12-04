@@ -4,9 +4,13 @@
 // and a short press here becomes a logind Suspend() call. The folio cover
 // (hall sensor, EV_SW/SW_LID) suspends on close; cover-open wakes from deep
 // suspend natively (SPLD folio wake — IRQ 39, wakeup-reason 0x08).
+// With an idle timeout argument (seconds), it also suspends after that long
+// with no touch or pen input, so one daemon decides every "go to sleep" and
+// no app has to (KoReader's own autosuspend is paused under the fb shim).
 //
 // Event-driven state machine (no timed drains):
 //   input fds — the bbnsm pwrkey evdev device + the hall-sensor (SW_LID) device
+//               (+ touch and pen, only to time idleness)
 //   sd-bus fd — logind's PrepareForSleep signal (true = about to sleep,
 //               false = resumed; the false edge fires even when the suspend
 //               attempt fails, so the machine self-heals)
@@ -24,6 +28,8 @@
 //              source fires on any cover edge, so closing the cover over a
 //              sleeping device wakes it; the SW_LID close event lands inside
 //              the debounce window and, being a switch state, never re-fires.
+// The daemon starts in RESUME_DEBOUNCE (STARTUP_DEBOUNCE_MS) so the power-on
+// press cannot suspend a device that is still booting.
 // A generous fallback timeout re-arms from SUSPENDING (via RESUME_DEBOUNCE)
 // if no resume edge ever arrives (e.g. logind restarted mid-flight).
 #define _GNU_SOURCE
@@ -47,6 +53,11 @@
 // synthesized at thaw, sub-second after PrepareForSleep(false) — this is not a
 // human-timing race.
 #define RESUME_DEBOUNCE_MS 1500
+// Same discard at daemon start, but longer: the power-on press can reach the
+// evdev device as a late KEY_POWER once the daemon is listening (observed: a
+// Suspend() ~1.7 s after start, 19 s into a cold boot, with nobody pressing).
+// Ends in AWAKE without the cover check: a deliberate power-on stays on.
+#define STARTUP_DEBOUNCE_MS 5000
 // Fallback: re-arm if no resume edge arrives after a suspend request (ms).
 #define SUSPENDING_TIMEOUT_MS 90000
 
@@ -97,6 +108,42 @@ static int open_pwrkey(int *lid_fd) {
     closedir(d);
     if (fd < 0) fd = fallback;
     return fd;
+}
+
+// Activity sources for idle suspend: every evdev device reporting absolute
+// axes (the touchscreen and the pen digitizer). Read alongside the apps, never
+// grabbed: KoReader runs with KO_DONT_GRAB_INPUT=1. The PIN pad does grab them
+// while it is up, which is fine: the lock's own timeout covers that window.
+#define MAX_ACTIVITY 6
+static int open_activity(int *fds) {
+    DIR *d = opendir("/dev/input");
+    if (!d) return 0;
+    struct dirent *e;
+    char path[300];
+    unsigned long evbit[NLONGS(EV_MAX + 1)];
+    int n = 0;
+    while (n < MAX_ACTIVITY && (e = readdir(d))) {
+        if (strncmp(e->d_name, "event", 5) != 0) continue;
+        snprintf(path, sizeof path, "/dev/input/%s", e->d_name);
+        int f = open(path, O_RDONLY | O_NONBLOCK | O_CLOEXEC);
+        if (f < 0) continue;
+        memset(evbit, 0, sizeof evbit);
+        ioctl(f, EVIOCGBIT(0, sizeof evbit), evbit);
+        if (test_bit(evbit, EV_ABS))
+            fds[n++] = f;
+        else
+            close(f);
+    }
+    closedir(d);
+    return n;
+}
+
+// Drain an activity device; returns 1 if it delivered anything.
+static int drain_activity(int fd) {
+    struct input_event ev[16];
+    int any = 0;
+    while (read(fd, ev, sizeof ev) > 0) any = 1;
+    return any;
 }
 
 // Live cover state (not events): SW_LID bit of the device's switch bitmap.
@@ -158,7 +205,9 @@ static int on_prepare_for_sleep(sd_bus_message *m, void *userdata, sd_bus_error 
     return 0;
 }
 
-int main(void) {
+int main(int argc, char **argv) {
+    // Optional argument: idle-suspend timeout in seconds (0 or absent = off).
+    long long idle_ms = argc > 1 ? atoll(argv[1]) * 1000 : 0;
     int lid_fd = -1;
     int input_fd = open_pwrkey(&lid_fd);
     if (input_fd < 0) {
@@ -179,10 +228,18 @@ int main(void) {
         return 1;
     }
 
-    enum state st = AWAKE;
+    enum state st = RESUME_DEBOUNCE;
     long long state_since = now_ms();
+    long long debounce_ms = STARTUP_DEBOUNCE_MS; // RESUME_DEBOUNCE_MS after the first sleep
+    int starting = 1;
+    long long last_activity = state_since; // reset by input and by every wake
 
-    struct pollfd fds[3];
+    int act_fds[MAX_ACTIVITY];
+    int nact = idle_ms > 0 ? open_activity(act_fds) : 0;
+    if (idle_ms > 0 && nact == 0)
+        fprintf(stderr, "chiappa-powerkey: no touch/pen device found, idle suspend off\n");
+
+    struct pollfd fds[3 + MAX_ACTIVITY];
     int nfds = 0;
     int key_idx = nfds++;
     fds[key_idx] = (struct pollfd){input_fd, POLLIN, 0};
@@ -193,6 +250,10 @@ int main(void) {
     }
     int bus_idx = nfds++;
     fds[bus_idx] = (struct pollfd){sd_bus_get_fd(bus), POLLIN, 0};
+    int act_idx = nfds;
+    for (int i = 0; i < nact; i++)
+        fds[nfds++] = (struct pollfd){act_fds[i], POLLIN, 0};
+    if (nact == 0) idle_ms = 0;
 
     for (;;) {
         // A synchronous Suspend() call reads incoming signals into sd-bus's
@@ -204,10 +265,12 @@ int main(void) {
 
         int timeout = -1;
         if (st == RESUME_DEBOUNCE)
-            timeout = (int)(RESUME_DEBOUNCE_MS - (now_ms() - state_since));
+            timeout = (int)(debounce_ms - (now_ms() - state_since));
         else if (st == SUSPENDING)
             timeout = (int)(SUSPENDING_TIMEOUT_MS - (now_ms() - state_since));
-        if (timeout < 0 && st != AWAKE) timeout = 0;
+        else if (idle_ms > 0) // AWAKE
+            timeout = (int)(idle_ms - (now_ms() - last_activity));
+        if (timeout < 0 && (st != AWAKE || idle_ms > 0)) timeout = 0;
         if (sleep_edge || (resumed_edge && st == SUSPENDING)) timeout = 0;
 
         int r = poll(fds, nfds, timeout);
@@ -223,6 +286,10 @@ int main(void) {
         if (lid_idx >= 0 && (fds[lid_idx].revents & POLLIN))
             pressed |= drain_input(lid_fd);
         long long t = now_ms();
+        // Touch or pen use, in any state (always drained, or poll spins)
+        for (int i = 0; i < nact; i++)
+            if ((fds[act_idx + i].revents & POLLIN) && drain_activity(fds[act_idx + i].fd))
+                last_activity = t;
 
         if (sleep_edge) {
             sleep_edge = 0;
@@ -239,6 +306,15 @@ int main(void) {
                 resumed_edge = 0;
                 st = SUSPENDING;
                 state_since = t;
+            } else if (idle_ms > 0 && t - last_activity >= idle_ms) {
+                // No touch or pen for the idle timeout. A refused Suspend()
+                // (e.g. a logind block inhibitor) waits another full period.
+                if (request_suspend(bus) >= 0) {
+                    resumed_edge = 0;
+                    st = SUSPENDING;
+                    state_since = t;
+                }
+                last_activity = t;
             }
             break;
         case SUSPENDING:
@@ -247,26 +323,39 @@ int main(void) {
             // itself (CLOCK_BOOTTIME advances across suspend); it must land in
             // RESUME_DEBOUNCE, not AWAKE, or the replayed wake press
             // re-suspends the device.
-            if (resumed_edge) {
+            if (resumed_edge || t - state_since >= SUSPENDING_TIMEOUT_MS) {
                 resumed_edge = 0;
+                starting = 0;
+                // Woken with the cover closed (closing it over a sleeping
+                // device fires the folio wake too): back to sleep at once.
+                // The cover is a switch state, so the press debounce does not
+                // apply, and every second spent awake here (the keyguard
+                // starting to draw) is a second in which opening the cover
+                // is lost to the next suspend.
+                if (lid_closed(lid_fd) && request_suspend(bus) >= 0) {
+                    state_since = t;
+                    break;
+                }
                 st = RESUME_DEBOUNCE;
                 state_since = t;
-            } else if (t - state_since >= SUSPENDING_TIMEOUT_MS) {
-                st = RESUME_DEBOUNCE;
-                state_since = t;
+                debounce_ms = RESUME_DEBOUNCE_MS;
             }
             break;
         case RESUME_DEBOUNCE:
             // Discard the replayed wake-press burst, then re-arm — or, if
             // this wake was the cover closing, go straight back to sleep.
-            if (t - state_since >= RESUME_DEBOUNCE_MS) {
-                if (lid_closed(lid_fd) && request_suspend(bus) >= 0) {
+            // (At startup: discard the power-on press, then simply re-arm.)
+            if (t - state_since >= debounce_ms) {
+                if (!starting && lid_closed(lid_fd) && request_suspend(bus) >= 0) {
                     resumed_edge = 0;
                     st = SUSPENDING;
                 } else {
                     st = AWAKE;
+                    last_activity = t; // a wake counts as use
                 }
                 state_since = t;
+                debounce_ms = RESUME_DEBOUNCE_MS;
+                starting = 0;
             }
             break;
         }

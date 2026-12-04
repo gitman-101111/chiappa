@@ -32,7 +32,11 @@
 #include <time.h>
 #include <unistd.h>
 
-#define WAIT_TIMEOUT_MS 10000
+// A full-frame refresh lands in ~4 s (sleep art measured at 4.3 s door to
+// door). A wait that has not settled by 6 s will not: it is racing another
+// client's draw (the keyguard starting up as the device goes back to sleep),
+// and every extra second delays the suspend it guards.
+#define WAIT_TIMEOUT_MS 6000
 
 /* Panel geometry: REQUIRED SWTFB_WIDTH/SWTFB_HEIGHT env vars (same
  * convention as einkbridge). No compiled-in default. */
